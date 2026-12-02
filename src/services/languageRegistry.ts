@@ -392,6 +392,16 @@ export function textMatchesLanguageScript(text: string, code: string): boolean {
   return pattern.test(text);
 }
 
+/**
+ * The expected-script pattern for a language, or undefined for
+ * Latin-script languages (which have no distinguishing script).
+ * Used by the source/translation separator to tell the foreign
+ * sentence apart from the English one without looking at punctuation.
+ */
+export function getLanguageScriptPattern(code: string): RegExp | undefined {
+  return SCRIPT_PATTERNS[code as LanguageCode];
+}
+
 export function isUnspacedLanguage(code: string): boolean {
   const profile = getLanguageProfile(code);
   return profile.tokenization === 'unspaced';
