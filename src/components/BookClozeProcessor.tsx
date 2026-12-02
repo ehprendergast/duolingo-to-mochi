@@ -34,7 +34,7 @@ import {
 const BookClozeProcessor: React.FC = () => {
   const [passages, setPassages] = useState<BookPassage[]>([]);
   const [activeId, setActiveId] = useState<string | null>(null);
-  const [selection, setSelection] = useState('');
+  const [selectionRange, setSelectionRange] = useState<{ start: number; end: number } | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [previewMode, setPreviewMode] = useState<PreviewMode>('answers');
   const [previewGroup, setPreviewGroup] = useState<number>(1);
@@ -48,6 +48,18 @@ const BookClozeProcessor: React.FC = () => {
 
   const active = passages.find((p) => p.id === activeId) ?? null;
   const activeGroups = useMemo(() => (active ? listClozeGroups(active.text) : []), [active]);
+  const selection = useMemo(
+    () =>
+      active && selectionRange
+        ? active.text.substring(selectionRange.start, selectionRange.end)
+        : '',
+    [active, selectionRange]
+  );
+
+  // A selection from one passage must never enable actions on another.
+  useEffect(() => {
+    setSelectionRange(null);
+  }, [activeId]);
 
   // Revoke object URLs on unmount
   useEffect(() => {
@@ -152,14 +164,63 @@ const BookClozeProcessor: React.FC = () => {
   const refreshSelection = useCallback(() => {
     const ta = textareaRef.current;
     if (!ta) return;
-    setSelection(ta.value.substring(ta.selectionStart, ta.selectionEnd));
+    const { selectionStart, selectionEnd } = ta;
+    if (selectionStart === null || selectionEnd === null) return;
+    const next =
+      selectionStart === selectionEnd ? null : { start: selectionStart, end: selectionEnd };
+    setSelectionRange((prev) =>
+      prev?.start === next?.start && prev?.end === next?.end ? prev : next
+    );
   }, []);
+
+  const refreshSelectionSoon = useCallback(() => {
+    refreshSelection();
+    window.setTimeout(refreshSelection, 50);
+    window.setTimeout(refreshSelection, 200);
+  }, [refreshSelection]);
+
+  // iOS Chrome (WKWebView) does not reliably dispatch the textarea `select`
+  // event when a selection is created or adjusted with the touch handles,
+  // so React's onSelect alone can leave the action buttons disabled forever.
+  // Listen natively, follow document selection changes, and poll briefly
+  // while the editor is focused to catch handle drags that fire no event.
+  useEffect(() => {
+    const ta = textareaRef.current;
+    if (!ta) return;
+
+    const syncDocumentSelection = () => {
+      // Ignore a collapsed range once the editor has lost focus: tapping an
+      // action button can blur the textarea, and the captured selection must
+      // survive that blur until the click lands.
+      if (document.activeElement === ta || ta.selectionStart !== ta.selectionEnd) {
+        refreshSelection();
+      }
+    };
+    const poll = window.setInterval(syncDocumentSelection, 200);
+
+    ta.addEventListener('select', refreshSelection);
+    ta.addEventListener('keyup', refreshSelection);
+    ta.addEventListener('click', refreshSelection);
+    ta.addEventListener('pointerup', refreshSelectionSoon);
+    ta.addEventListener('touchend', refreshSelectionSoon);
+    document.addEventListener('selectionchange', syncDocumentSelection);
+
+    return () => {
+      window.clearInterval(poll);
+      ta.removeEventListener('select', refreshSelection);
+      ta.removeEventListener('keyup', refreshSelection);
+      ta.removeEventListener('click', refreshSelection);
+      ta.removeEventListener('pointerup', refreshSelectionSoon);
+      ta.removeEventListener('touchend', refreshSelectionSoon);
+      document.removeEventListener('selectionchange', syncDocumentSelection);
+    };
+  }, [activeId, refreshSelection, refreshSelectionSoon]);
 
   const setActiveText = useCallback(
     (text: string) => {
       if (!active) return;
       updatePassage(active.id, { text });
-      setSelection('');
+      setSelectionRange(null);
     },
     [active, updatePassage]
   );
@@ -426,9 +487,16 @@ const BookClozeProcessor: React.FC = () => {
                 <textarea
                   ref={textareaRef}
                   value={active.text}
-                  onChange={(e) => updatePassage(active.id, { text: e.target.value })}
+                  onChange={(e) => {
+                    setSelectionRange(null);
+                    updatePassage(active.id, { text: e.target.value });
+                  }}
                   onSelect={refreshSelection}
                   onKeyUp={refreshSelection}
+                  onClick={refreshSelection}
+                  onMouseUp={refreshSelection}
+                  onPointerUp={refreshSelectionSoon}
+                  onTouchEnd={refreshSelectionSoon}
                   onKeyDown={handleEditorKeyDown}
                   rows={14}
                   className="w-full p-3 border rounded-lg font-mono resize-y focus:outline-none focus:ring-2 focus:ring-indigo-500 focus:border-transparent leading-relaxed"
