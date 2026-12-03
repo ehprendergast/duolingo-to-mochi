@@ -203,7 +203,10 @@ export const processImageWithTesseractOCR = async (imageUrl: string, language: s
       .map(line => ({
         text: line.text,
         confidence: line.confidence / 100,
-        boundingBox: Array.isArray(line.bbox) ? (line.bbox as any).map((c: any) => c) : [],
+        // Tesseract's bbox is an {x0, y0, x1, y1} object, not an array —
+        // the old Array.isArray check never matched, so geometry was
+        // silently dropped and the separator never saw line heights.
+        boundingBox: line.bbox ? [line.bbox.x0, line.bbox.y0, line.bbox.x1, line.bbox.y1] : [],
       }));
 
     return ocrResults;
