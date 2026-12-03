@@ -105,6 +105,49 @@ async function handleRequest(req) {
   }
 }
 
+function linesFromWordAnnotations(annotations) {
+  const words = (annotations || []).slice(1).map((a) => {
+    const vertices = a.boundingPoly?.vertices || [];
+    if (!a.description || vertices.length === 0) return null;
+    const xs = vertices.map((p) => p.x || 0);
+    const ys = vertices.map((p) => p.y || 0);
+    const box = {
+      x0: Math.min(...xs),
+      x1: Math.max(...xs),
+      y0: Math.min(...ys),
+      y1: Math.max(...ys),
+    };
+    return { text: a.description, ...box, cy: (box.y0 + box.y1) / 2, h: box.y1 - box.y0 };
+  }).filter(Boolean);
+  if (words.length === 0) return null;
+
+  words.sort((a, b) => a.cy - b.cy || a.x0 - b.x0);
+  const grouped = [];
+  for (const w of words) {
+    const line = grouped[grouped.length - 1];
+    if (line && Math.abs(w.cy - line.cy) <= Math.max(w.h, line.h) * 0.6) {
+      line.words.push(w);
+      line.cy = line.words.reduce((s, x) => s + x.cy, 0) / line.words.length;
+      line.h = Math.max(line.h, w.h);
+    } else {
+      grouped.push({ words: [w], cy: w.cy, h: w.h });
+    }
+  }
+  return grouped.map((line) => {
+    const ws = [...line.words].sort((a, b) => a.x0 - b.x0);
+    return {
+      text: ws.map((w) => w.text).join(' '),
+      confidence: 0.95,
+      boundingBox: [
+        Math.min(...ws.map((w) => w.x0)),
+        Math.min(...ws.map((w) => w.y0)),
+        Math.max(...ws.map((w) => w.x1)),
+        Math.max(...ws.map((w) => w.y1)),
+      ],
+    };
+  });
+}
+
 async function handleGoogleVision(base64Image, language) {
   const base64Data = base64Image.replace(/^data:image\/\w+;base64,/, '');
 
@@ -189,7 +232,13 @@ async function handleGoogleVision(base64Image, language) {
   }
 
   const fullText = annotations[0].description || '';
-  const lines = fullText.split('\n').filter(l => l.trim()).map(text => ({
+  // Rebuild the lines from the word-level annotations (which carry
+  // bounding boxes) instead of splitting the flat full text: the
+  // separator needs each line's height and vertical position, because
+  // the card's two blocks are distinguished by their typography —
+  // the foreign block is set larger than the translation. Group words
+  // whose vertical centers sit within a fraction of their height.
+  const lines = linesFromWordAnnotations(annotations) ?? fullText.split('\n').filter(l => l.trim()).map(text => ({
     text,
     confidence: 0.95,
     boundingBox: []

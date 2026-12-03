@@ -2,7 +2,7 @@ import { ProcessedTextPair } from '../types';
 import { Token } from '../services/japaneseTokenizer';
 import { containsKanji } from './kana';
 import { getLanguageProfile, isUnspacedLanguage } from '../services/languageRegistry';
-import { splitSourceTranslation } from './separateText';
+import { splitSourceTranslation, type LineMetric } from './separateText';
 
 /**
  * Formats a single text pair as one Mochi card block (no separator).
@@ -442,8 +442,8 @@ export const formatTranslationWithSelections = (
  * plus per-word language evidence (and, for Japanese/Chinese, on the
  * script transition). Only the English cleanup below stays here.
  */
-export const separateTextPairs = (text: string, sourceLanguage: string): { sourceText: string; translationText: string } => {
-  const separated = splitSourceTranslation(text, sourceLanguage);
+export const separateTextPairs = (text: string, sourceLanguage: string, lineMetrics?: (LineMetric | undefined)[]): { sourceText: string; translationText: string } => {
+  const separated = splitSourceTranslation(text, sourceLanguage, lineMetrics);
   const sourceText = separated.sourceText;
   let translationText = separated.translationText;
 
