@@ -39,6 +39,25 @@ export interface SeparatedText {
   translationText: string;
 }
 
+/**
+ * Geometry of one OCR line, when the OCR provider supplies it:
+ * the line's height and vertical extent in image pixels. Layout is
+ * the card's ground-truth structure — the foreign block is set in a
+ * larger, bolder type than the translation block, and the gap
+ * between the blocks is wider than the leading inside a block — so
+ * when metrics exist they outrank word lists, which can only ever
+ * cover the words someone thought to enumerate.
+ */
+export interface LineMetric {
+  height: number;
+  y0: number;
+  y1: number;
+}
+
+function isWatermarkLine(line: string): boolean {
+  return line.toLowerCase().replace(/[^\p{L}]/gu, '') === 'duolingo';
+}
+
 const ENGLISH_STOPWORDS = new Set([
   'the', 'a', 'an', 'am', 'is', 'are', 'was', 'were', 'be', 'been', 'being',
   'i', 'you', 'he', 'she', 'it', 'we', 'they', 'me', 'him', 'her', 'us', 'them',
@@ -194,12 +213,26 @@ function wordEvidence(
   return { src, eng };
 }
 
-function splitSpaced(text: string, sourceLanguage: string): SeparatedText {
+function splitSpaced(
+  text: string,
+  sourceLanguage: string,
+  lineMetrics?: (LineMetric | undefined)[]
+): SeparatedText {
   const cleaned = text.replace(/\| /g, 'I '); // Common Tesseract error, as before
-  const lines = cleaned
+  // Keep each line paired with its geometry through every filter, so
+  // the metrics stay aligned with the lines they describe.
+  let pairs = cleaned
     .split('\n')
-    .map((l) => l.trim())
-    .filter((l) => l.length > 0);
+    .map((l, i) => ({ text: l.trim(), metric: lineMetrics?.[i] }))
+    .filter((p) => p.text.length > 0)
+    .filter((p) => !isWatermarkLine(p.text));
+  if (pairs.length > 0) {
+    const last = pairs[pairs.length - 1];
+    last.text = last.text.replace(/\s*duolingo[.\s]*$/i, '').trimEnd();
+    if (last.text.length === 0) pairs = pairs.slice(0, -1);
+  }
+  const lines = pairs.map((p) => p.text);
+  const metrics = pairs.map((p) => p.metric);
 
   if (lines.length === 0) return { sourceText: '', translationText: '' };
 
@@ -257,6 +290,61 @@ function splitSpaced(text: string, sourceLanguage: string): SeparatedText {
     prefixSrc[b] - prefixEng[b] + (totalEng - prefixEng[b]) - (totalSrc - prefixSrc[b]);
   const isSupported = (b: number) => prefixSrc[b] >= 2 && totalEng - prefixEng[b] >= 2;
 
+  // Layout evidence for the boundary after line k — structural facts
+  // about the card, none of them a word list:
+  //  - a block-final line ends a sentence, so it carries terminal
+  //    punctuation; a wrapped line mid-block does not. (A bonus only:
+  //    a block with no terminal punctuation simply scores zero here.
+  //    This is punctuation as layout, not the old punctuation counting,
+  //    which assumed how many marks each side contains.)
+  //  - the source block is set larger than the translation block, so
+  //    line height drops across the boundary;
+  //  - the vertical gap between blocks exceeds the leading within a
+  //    block.
+  const candidateLine = new Map<number, number>();
+  if (lines.length >= 2) {
+    let count = 0;
+    for (let k = 0; k < lines.length - 1; k++) {
+      count += lineWordCounts[k];
+      candidateLine.set(count, k);
+    }
+  }
+  const heights = metrics.map((m) => (m && m.height > 0 ? m.height : undefined));
+  const gaps: number[] = [];
+  for (let k = 0; k + 1 < metrics.length; k++) {
+    const a = metrics[k];
+    const b = metrics[k + 1];
+    if (a && b) gaps.push(Math.max(0, b.y0 - a.y1));
+  }
+  const median = (xs: number[]) => {
+    if (xs.length === 0) return 0;
+    const s = [...xs].sort((x, y) => x - y);
+    return s[Math.floor(s.length / 2)];
+  };
+  const medianGap = median(gaps);
+  const medianHeight = median(heights.filter((h): h is number => h !== undefined));
+  const heightDrop = (k: number) => {
+    const above = heights[k];
+    const below = heights[k + 1];
+    if (!above || !below) return 0;
+    return Math.max(0, (above - below) / Math.max(above, below));
+  };
+  const layoutScore = (b: number) => {
+    const k = candidateLine.get(b);
+    if (k === undefined) return 0;
+    let score = 0;
+    if (/[.!?…]["'”’)\]]*$/.test(lines[k])) score += 4;
+    const drop = heightDrop(k);
+    if (drop > 0.08) score += drop * 20;
+    const a = metrics[k];
+    const bb = metrics[k + 1];
+    if (a && bb && medianHeight > 0) {
+      const gap = Math.max(0, bb.y0 - a.y1);
+      score += Math.min(1, Math.max(0, (gap - medianGap) / medianHeight)) * 4;
+    }
+    return score;
+  };
+
   const charsBefore = (b: number) => rawWords.slice(0, b).join(' ').length;
   const totalChars = rawWords.join(' ').length;
   const balance = (b: number) => Math.abs(charsBefore(b) - (totalChars - charsBefore(b)));
@@ -266,7 +354,7 @@ function splitSpaced(text: string, sourceLanguage: string): SeparatedText {
   let bestBalance = Infinity;
   for (const b of candidates) {
     if (!isSupported(b)) continue;
-    const score = netScore(b);
+    const score = netScore(b) + layoutScore(b);
     if (score > bestScore || (score === bestScore && balance(b) < bestBalance)) {
       best = b;
       bestScore = score;
@@ -279,6 +367,25 @@ function splitSpaced(text: string, sourceLanguage: string): SeparatedText {
       // One line and no supported boundary: cannot split responsibly.
       return { sourceText: lines.join(' '), translationText: '' };
     }
+    // No lexically supported boundary. If the layout speaks clearly —
+    // a marked type-size drop at some boundary — trust it over
+    // silence: a content-word-only block is invisible to word lists
+    // but not to the card's typography.
+    let layoutBest = -1;
+    let layoutBestScore = -Infinity;
+    for (const b of candidates) {
+      const k = candidateLine.get(b);
+      if (k === undefined || heightDrop(k) < 0.2) continue;
+      const s = layoutScore(b);
+      if (s > layoutBestScore) {
+        layoutBestScore = s;
+        layoutBest = b;
+      }
+    }
+    if (layoutBest >= 0) best = layoutBest;
+  }
+
+  if (best < 0) {
     // Multi-line but no lexical support anywhere (e.g. both sentences
     // are content words only): fall back to the most length-balanced
     // line split — the card's two blocks are of comparable length.
@@ -361,8 +468,6 @@ function splitUnspaced(text: string, sourceLanguage: string): SeparatedText {
  * watermark, and drop a trailing standalone watermark token.
  */
 function stripDuolingoWatermark(text: string): string {
-  const isWatermarkLine = (line: string) =>
-    line.toLowerCase().replace(/[^\p{L}]/gu, '') === 'duolingo';
   const kept = text.split('\n').filter((line) => !isWatermarkLine(line));
   return kept
     .join('\n')
@@ -372,13 +477,22 @@ function stripDuolingoWatermark(text: string): string {
 
 /**
  * Split OCR text from a Duolingo card into the foreign sentence and its
- * English translation, without using sentence punctuation as a signal.
+ * English translation. `lineMetrics`, when given, is parallel to
+ * `text.split('\n')` — one entry per raw line, undefined where the
+ * provider gave no geometry for that line.
  */
-export function splitSourceTranslation(text: string, sourceLanguage: string): SeparatedText {
+export function splitSourceTranslation(
+  text: string,
+  sourceLanguage: string,
+  lineMetrics?: (LineMetric | undefined)[]
+): SeparatedText {
   if (!text || !text.trim()) return { sourceText: '', translationText: '' };
-  const cleanedText = stripDuolingoWatermark(text);
-  if (!cleanedText.trim()) return { sourceText: '', translationText: '' };
-  return isUnspacedLanguage(sourceLanguage)
-    ? splitUnspaced(cleanedText, sourceLanguage)
-    : splitSpaced(cleanedText, sourceLanguage);
+  if (isUnspacedLanguage(sourceLanguage)) {
+    const cleanedText = stripDuolingoWatermark(text);
+    if (!cleanedText.trim()) return { sourceText: '', translationText: '' };
+    return splitUnspaced(cleanedText, sourceLanguage);
+  }
+  // The spaced path drops watermark lines itself, keeping each line's
+  // metrics attached to it; pre-stripping here would shift the indices.
+  return splitSpaced(text, sourceLanguage, lineMetrics);
 }

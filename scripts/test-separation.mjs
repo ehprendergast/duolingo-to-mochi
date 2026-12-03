@@ -218,6 +218,52 @@ check(
   'I am a student'
 );
 
+/* ------------- Layout-aware separation (Dec 3, second report) ------------- */
+
+// The reported card: the split landed after the FIRST Spanish line,
+// absorbing "ahora me siento mejor." into the translation. That line
+// is lexically quiet — its only scored word, "me", is an English
+// stopword — so word evidence alone preferred the wrong boundary.
+// Stopword lists are not the fix; the card's structure is: the second
+// Spanish line ends a sentence (block-final punctuation) and, with
+// geometry, the type size drops and the gap widens at the real seam.
+const GRACIAS_CARD =
+  'Gracias a tu apoyo salí adelante y\nahora me siento mejor.\nThanks to your help, I got to a better\nplace, and now I feel better.';
+
+check(
+  'Spanish two-line block, quiet second line (text only)',
+  GRACIAS_CARD,
+  'spa',
+  'Gracias a tu apoyo salí adelante y ahora me siento mejor.',
+  'Thanks to your help, I got to a better place, and now I feel better.'
+);
+
+test('Spanish two-line block, quiet second line (with line geometry)', () => {
+  const metrics = [
+    { height: 46, y0: 100, y1: 146 },
+    { height: 46, y0: 160, y1: 206 },
+    { height: 34, y0: 240, y1: 274 },
+    { height: 34, y0: 286, y1: 320 },
+  ];
+  const { sourceText, translationText } = splitSourceTranslation(GRACIAS_CARD, 'spa', metrics);
+  assert.equal(sourceText, 'Gracias a tu apoyo salí adelante y ahora me siento mejor.');
+  assert.equal(translationText, 'Thanks to your help, I got to a better place, and now I feel better.');
+});
+
+test('geometry rescues a split with no lexical evidence at all', () => {
+  const metrics = [
+    { height: 46, y0: 100, y1: 146 },
+    { height: 34, y0: 180, y1: 214 },
+  ];
+  const { sourceText, translationText } = splitSourceTranslation(
+    'Cosas raras pasan\nStrange things happen',
+    'spa',
+    metrics
+  );
+  assert.equal(sourceText, 'Cosas raras pasan');
+  assert.equal(translationText, 'Strange things happen');
+});
+
 /* ---------------------------- Degenerate ---------------------------- */
 
 test('empty text yields empty pair', () => {

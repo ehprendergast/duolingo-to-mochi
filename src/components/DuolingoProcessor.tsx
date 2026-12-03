@@ -56,7 +56,24 @@ const DuolingoProcessor: React.FC = () => {
         try {
           const ocrResult = await processImageWithTesseractOCR(result.imageUrl, sourceLanguage);
           const combinedText = ocrResult.map((r) => r.text).join('\n');
-          const { sourceText, translationText } = separateTextPairs(combinedText, sourceLanguage);
+          // Line geometry for the separator, parallel to
+          // combinedText.split('\n'): an OCR item whose text contains
+          // newlines contributes its box to its first segment only.
+          let lineMetrics: ({ height: number; y0: number; y1: number } | undefined)[] | undefined;
+          if (ocrResult.length >= 2) {
+            const per: ({ height: number; y0: number; y1: number } | undefined)[] = [];
+            for (const r of ocrResult) {
+              const bb = r.boundingBox;
+              const metric = bb && bb.length === 4
+                ? { height: bb[3] - bb[1], y0: bb[1], y1: bb[3] }
+                : undefined;
+              r.text.split('\n').forEach((_, i) => per.push(i === 0 ? metric : undefined));
+            }
+            if (per.length === combinedText.split('\n').length && per.some(Boolean)) {
+              lineMetrics = per;
+            }
+          }
+          const { sourceText, translationText } = separateTextPairs(combinedText, sourceLanguage, lineMetrics);
           
           const processedPair: ProcessedTextPair = {
             id: result.id,
