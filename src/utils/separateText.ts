@@ -242,6 +242,7 @@ function splitSpaced(
   const rawWords: string[] = [];
   const srcEvidence: number[] = [];
   const engEvidence: number[] = [];
+  const wordHasScript: boolean[] = [];
   const lineWordCounts: number[] = [];
   for (const line of lines) {
     const words = line.split(/\s+/).filter(Boolean);
@@ -251,6 +252,7 @@ function splitSpaced(
       const ev = wordEvidence(w, sourceStopwords, scriptPattern);
       srcEvidence.push(ev.src);
       engEvidence.push(ev.eng);
+      wordHasScript.push(scriptPattern ? scriptPattern.test(w) : false);
     }
   }
 
@@ -289,6 +291,29 @@ function splitSpaced(
   const netScore = (b: number) =>
     prefixSrc[b] - prefixEng[b] + (totalEng - prefixEng[b]) - (totalSrc - prefixSrc[b]);
   const isSupported = (b: number) => prefixSrc[b] >= 2 && totalEng - prefixEng[b] >= 2;
+
+  // A script transition is structural evidence too, and for a
+  // non-Latin-script language it needs no word list at all: a
+  // boundary is script-supported when every word above it is in the
+  // source script, no word below it is, and the text below contains
+  // Latin letters. A Latin loanword inside the source sentence fails
+  // the test (source script follows it), so source-only input stays
+  // protected. This is what splits a one-word vocabulary card —
+  // 호수 / lake — when the OCR delivers it as a single line: neither
+  // word is in any stopword list, and there is no sentence whose
+  // evidence could accumulate. (Latin-script languages have no
+  // script pattern, so this never fires for them.)
+  const prefixScript: number[] = [0];
+  for (let i = 0; i < rawWords.length; i++) {
+    prefixScript.push(prefixScript[i] + (wordHasScript[i] ? 1 : 0));
+  }
+  const totalScript = prefixScript[prefixScript.length - 1];
+  const isScriptSupported = (b: number) =>
+    !!scriptPattern &&
+    b >= 1 &&
+    prefixScript[b] === b &&
+    totalScript - prefixScript[b] === 0 &&
+    /[A-Za-z]/.test(rawWords.slice(b).join(' '));
 
   // Layout evidence for the boundary after line k — structural facts
   // about the card, none of them a word list:
@@ -353,7 +378,7 @@ function splitSpaced(
   let bestScore = -Infinity;
   let bestBalance = Infinity;
   for (const b of candidates) {
-    if (!isSupported(b)) continue;
+    if (!isSupported(b) && !isScriptSupported(b)) continue;
     const score = netScore(b) + layoutScore(b);
     if (score > bestScore || (score === bestScore && balance(b) < bestBalance)) {
       best = b;

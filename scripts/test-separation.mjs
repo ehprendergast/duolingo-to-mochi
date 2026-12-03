@@ -264,6 +264,32 @@ test('geometry rescues a split with no lexical evidence at all', () => {
   assert.equal(translationText, 'Strange things happen');
 });
 
+/* ------------- Script transition as evidence (Dec 3, third report) ------------- */
+
+// A one-word Korean vocabulary card, 호수 / lake, came back unsplit
+// ("호수 lake" as source, empty translation) when the OCR delivered
+// it as a single line. Neither word appears in any stopword list and
+// a lone word accumulates no sentence evidence — but the script
+// transition is the seam, and it is structural, not lexical.
+check('Korean vocabulary card on one line', '호수 lake', 'kor', '호수', 'lake');
+check('Korean vocabulary card on two lines', '호수\nlake', 'kor', '호수', 'lake');
+check(
+  'Korean sentence merged onto one line',
+  '저는 학생입니다 I am a student',
+  'kor',
+  '저는 학생입니다',
+  'I am a student'
+);
+// A Latin loanword inside a Korean sentence is not the boundary:
+// source script follows it, so the input stays whole.
+check(
+  'Korean source only, with a Latin loanword',
+  '저는 computer를 좋아해요',
+  'kor',
+  '저는 computer를 좋아해요',
+  ''
+);
+
 /* ---------------------------- Degenerate ---------------------------- */
 
 test('empty text yields empty pair', () => {
