@@ -1,0 +1,337 @@
+/**
+ * Punctuation-independent separation of a Duolingo card's OCR text into
+ * the foreign (source) sentence and its English translation.
+ *
+ * The previous implementation counted [.!?] characters and assumed the
+ * foreign sentence contained one or two of them. That breaks whenever
+ * the foreign sentence has no terminal punctuation, or has three or
+ * more marks (¡Hola! ¿Cómo estás? …). This module never looks at
+ * sentence punctuation. It uses signals that actually distinguish the
+ * two blocks on the card:
+ *
+ *  - Layout: OCR returns one entry per visual line, top to bottom, and
+ *    the foreign block always sits above the English block, so the
+ *    boundary is a line boundary whenever lines are available.
+ *  - Script: for languages with a non-Latin script (Korean, Russian,
+ *    Arabic, …) a word written in that script is source evidence.
+ *  - Vocabulary: function words are scored against an English stopword
+ *    list and a per-language stopword list. A word on both lists (e.g.
+ *    German "in", Dutch "we") scores for both sides and cancels out.
+ *  - Diacritics: accented letters and ¿ ¡ are source evidence, since
+ *    the English translation is plain ASCII in practice.
+ *
+ * The winning boundary maximises (source evidence above the boundary +
+ * English evidence below it). With no lexical signal at all — two
+ * content-word-only lines — the fallback is the most length-balanced
+ * line boundary, still with no reference to punctuation.
+ *
+ * Japanese/Chinese (unspaced) take a separate path: the source is the
+ * leading run of Japanese/Chinese script and the translation starts at
+ * the first Latin letter whose remainder contains no more source
+ * script (so a Latin loanword inside the Japanese sentence, like "CD"
+ * in 私はCDを聞きます, does not trigger an early split).
+ */
+
+import { getLanguageScriptPattern, isUnspacedLanguage } from '../services/languageRegistry.ts';
+
+export interface SeparatedText {
+  sourceText: string;
+  translationText: string;
+}
+
+const ENGLISH_STOPWORDS = new Set([
+  'the', 'a', 'an', 'am', 'is', 'are', 'was', 'were', 'be', 'been', 'being',
+  'i', 'you', 'he', 'she', 'it', 'we', 'they', 'me', 'him', 'her', 'us', 'them',
+  'my', 'your', 'his', 'its', 'our', 'their', 'mine', 'yours', 'hers', 'ours', 'theirs',
+  'this', 'that', 'these', 'those', 'and', 'or', 'but', 'if', 'then', 'so',
+  'in', 'on', 'at', 'to', 'of', 'for', 'with', 'by', 'from', 'about', 'into', 'over', 'under',
+  'do', 'does', 'did', 'have', 'has', 'had', 'having',
+  'will', 'would', 'can', 'could', 'shall', 'should', 'may', 'might', 'must',
+  'not', 'no', 'yes', 'what', 'where', 'when', 'why', 'how', 'who', 'whom', 'which',
+  'there', 'here', 'very', 'just', 'also', 'too', 'as', 'than',
+]);
+
+/** Function words per Latin-script (or partially Latin) source language. */
+const SOURCE_STOPWORDS: Record<string, Set<string>> = {
+  spa: new Set([
+    'el', 'la', 'los', 'las', 'un', 'una', 'unos', 'unas', 'es', 'son', 'soy', 'eres',
+    'está', 'están', 'estoy', 'yo', 'tú', 'él', 'ella', 'nosotros', 'nosotras',
+    'mi', 'mis', 'tu', 'tus', 'su', 'sus', 'y', 'o', 'pero', 'que', 'qué', 'de', 'del',
+    'en', 'a', 'al', 'con', 'por', 'para', 'sin', 'sobre', 'cómo', 'dónde', 'cuándo',
+    'quién', 'no', 'sí', 'muy', 'más', 'también', 'este', 'esta', 'esto', 'estos', 'estas',
+    'ese', 'esa', 'eso', 'tiene', 'tienen', 'tengo', 'hay', 'estamos', 'estás',
+  ]),
+  fra: new Set([
+    'le', 'la', 'les', 'des', 'du', 'un', 'une', 'est', 'sont', 'je', 'tu', 'il', 'elle',
+    'nous', 'vous', 'ils', 'elles', 'mon', 'ma', 'mes', 'ton', 'ta', 'tes', 'son', 'sa',
+    'ses', 'et', 'ou', 'mais', 'de', 'à', 'au', 'aux', 'en', 'dans', 'sur', 'pour',
+    'avec', 'pas', 'ne', 'que', 'qui', 'quoi', 'où', 'quand', 'comment', 'pourquoi',
+    'très', 'aussi', 'ce', 'cette', 'ces', 'oui', 'non', 'suis', 'es', 'sommes', 'êtes',
+    'ont', 'ai', 'as', 'a', 'avons', 'avez', 'être', 'chez',
+  ]),
+  deu: new Set([
+    'der', 'die', 'das', 'den', 'dem', 'des', 'ein', 'eine', 'einen', 'einem', 'einer',
+    'und', 'oder', 'aber', 'ist', 'sind', 'war', 'waren', 'ich', 'du', 'er', 'sie', 'es',
+    'wir', 'ihr', 'mein', 'meine', 'dein', 'seine', 'nicht', 'kein', 'keine', 'zu', 'von',
+    'mit', 'für', 'auf', 'an', 'am', 'in', 'im', 'aus', 'bei', 'nach', 'wie', 'wo', 'was',
+    'wer', 'wenn', 'auch', 'noch', 'schon', 'sehr', 'ja', 'nein', 'habe', 'hast', 'hat',
+    'haben', 'wird', 'werden', 'kann', 'muss', 'will', 'möchte', 'möchten',
+  ]),
+  ita: new Set([
+    'il', 'lo', 'la', 'i', 'gli', 'le', 'un', 'uno', 'una', 'è', 'sono', 'io', 'tu',
+    'lui', 'lei', 'noi', 'voi', 'loro', 'mio', 'mia', 'miei', 'tuo', 'tua', 'suo', 'sua',
+    'e', 'o', 'ma', 'di', 'a', 'da', 'in', 'con', 'su', 'per', 'tra', 'fra', 'che', 'chi',
+    'cosa', 'dove', 'quando', 'come', 'perché', 'non', 'sì', 'molto', 'anche', 'questo',
+    'questa', 'questi', 'queste', 'quello', 'quella', 'ho', 'hai', 'ha', 'abbiamo',
+    'avete', 'hanno', 'sto', 'sta', 'stanno',
+  ]),
+  por: new Set([
+    'o', 'a', 'os', 'as', 'um', 'uma', 'uns', 'umas', 'é', 'são', 'sou', 'eu', 'você',
+    'ele', 'ela', 'nós', 'meu', 'minha', 'seu', 'sua', 'e', 'ou', 'mas', 'de', 'do', 'da',
+    'dos', 'das', 'em', 'no', 'na', 'nos', 'nas', 'por', 'pelo', 'pela', 'para', 'com',
+    'sem', 'que', 'quem', 'onde', 'quando', 'como', 'porque', 'não', 'sim', 'muito',
+    'também', 'este', 'esta', 'isso', 'esse', 'essa', 'tem', 'tenho', 'está', 'estão',
+    'ao', 'aos', 'à', 'às',
+  ]),
+  nld: new Set([
+    'de', 'het', 'een', 'is', 'zijn', 'was', 'waren', 'ik', 'jij', 'hij', 'zij', 'wij',
+    'we', 'u', 'mijn', 'jouw', 'haar', 'ons', 'hun', 'en', 'of', 'maar', 'van', 'in',
+    'op', 'aan', 'tot', 'met', 'voor', 'bij', 'naar', 'uit', 'over', 'dat', 'die', 'dit',
+    'deze', 'wat', 'wie', 'waar', 'wanneer', 'hoe', 'waarom', 'niet', 'geen', 'ja',
+    'nee', 'heel', 'ook', 'nog', 'al', 'er', 'te', 'om', 'door', 'als', 'dan', 'toen',
+    'nu', 'hier', 'daar',
+  ]),
+  swe: new Set([
+    'det', 'den', 'ett', 'en', 'är', 'var', 'jag', 'du', 'han', 'hon', 'vi', 'ni', 'de',
+    'min', 'mitt', 'din', 'ditt', 'hans', 'hennes', 'vår', 'er', 'och', 'eller', 'men',
+    'av', 'i', 'på', 'till', 'med', 'för', 'om', 'att', 'som', 'inte', 'ja', 'nej',
+    'mycket', 'också', 'vad', 'när', 'hur', 'vem', 'varför', 'detta', 'denna',
+    'har', 'hade', 'ska', 'skall', 'kan', 'vill', 'från', 'efter', 'under', 'mellan',
+    'här', 'där', 'då', 'nu', 'sig', 'man',
+  ]),
+  pol: new Set([
+    'nie', 'się', 'jest', 'są', 'był', 'była', 'ja', 'ty', 'on', 'ona', 'ono', 'my',
+    'wy', 'oni', 'one', 'mój', 'moja', 'twój', 'jego', 'jej', 'nasz', 'wasz', 'ich',
+    'i', 'a', 'ale', 'lub', 'czy', 'że', 'to', 'ten', 'ta', 'te', 'tego', 'tej', 'temu',
+    'w', 'na', 'z', 'ze', 'do', 'od', 'dla', 'przez', 'przy', 'po', 'za', 'nad', 'pod',
+    'jak', 'co', 'kto', 'gdzie', 'kiedy', 'dlaczego', 'bardzo', 'też', 'także', 'już',
+    'jeszcze', 'tak', 'pan', 'pani',
+  ]),
+  tur: new Set([
+    'bir', 've', 'veya', 'ama', 'bu', 'şu', 'o', 'ben', 'sen', 'biz', 'siz', 'onlar',
+    'benim', 'senin', 'bizim', 'sizin', 'ne', 'nerede', 'nasıl', 'neden', 'kim',
+    'hangi', 'çok', 'da', 'de', 'için', 'gibi', 'kadar', 'sonra', 'önce', 'ile',
+    'mi', 'mı', 'mu', 'mü', 'evet', 'hayır', 'değil', 'var', 'yok', 'bugün',
+  ]),
+  vi: new Set([
+    'là', 'tôi', 'bạn', 'anh', 'chị', 'em', 'chúng', 'của', 'và', 'hoặc', 'nhưng',
+    'ở', 'trong', 'trên', 'dưới', 'với', 'cho', 'từ', 'đến', 'này', 'đó', 'kia',
+    'gì', 'đâu', 'ai', 'không', 'có', 'rất', 'cũng', 'đã', 'đang', 'sẽ', 'một',
+    'cái', 'người',
+  ]),
+  id: new Set([
+    'saya', 'aku', 'kamu', 'dia', 'kami', 'kita', 'mereka', 'adalah', 'ialah', 'dan',
+    'atau', 'tetapi', 'di', 'ke', 'dari', 'pada', 'dalam', 'dengan', 'untuk', 'oleh',
+    'ini', 'itu', 'apa', 'siapa', 'mana', 'kapan', 'bagaimana', 'mengapa', 'tidak',
+    'bukan', 'ya', 'sangat', 'juga', 'sudah', 'akan', 'sedang', 'ada', 'punya', 'bisa',
+    'harus',
+  ]),
+};
+
+function normalizeWord(word: string): string {
+  return word
+    .toLowerCase()
+    .replace(/^[^\p{L}\p{N}'’]+|[^\p{L}\p{N}'’]+$/gu, '');
+}
+
+/**
+ * Language evidence for one word, kept as two separate tallies: how
+ * source-like and how English-like it looks. A word can score on both
+ * sides (an ambiguous function word like German 'in'); the net score
+ * below is src − eng, so such words cancel out.
+ */
+function wordEvidence(
+  rawWord: string,
+  sourceStopwords: Set<string> | undefined,
+  scriptPattern: RegExp | undefined
+): { src: number; eng: number } {
+  let src = 0;
+  let eng = 0;
+  const norm = normalizeWord(rawWord);
+  if (norm) {
+    if (sourceStopwords?.has(norm)) src += 2;
+    if (ENGLISH_STOPWORDS.has(norm)) eng += 2;
+  }
+  if (scriptPattern && scriptPattern.test(rawWord)) src += 3;
+  if (/[¿¡]/.test(rawWord)) src += 2;
+  else if (/[À-ɏḀ-ỿ]/.test(rawWord)) src += 1; // Latin Extended letters: diacritics
+  return { src, eng };
+}
+
+function splitSpaced(text: string, sourceLanguage: string): SeparatedText {
+  const cleaned = text.replace(/\| /g, 'I '); // Common Tesseract error, as before
+  const lines = cleaned
+    .split('\n')
+    .map((l) => l.trim())
+    .filter((l) => l.length > 0);
+
+  if (lines.length === 0) return { sourceText: '', translationText: '' };
+
+  const sourceStopwords = SOURCE_STOPWORDS[sourceLanguage];
+  const scriptPattern = getLanguageScriptPattern(sourceLanguage);
+
+  const rawWords: string[] = [];
+  const srcEvidence: number[] = [];
+  const engEvidence: number[] = [];
+  const lineWordCounts: number[] = [];
+  for (const line of lines) {
+    const words = line.split(/\s+/).filter(Boolean);
+    lineWordCounts.push(words.length);
+    for (const w of words) {
+      rawWords.push(w);
+      const ev = wordEvidence(w, sourceStopwords, scriptPattern);
+      srcEvidence.push(ev.src);
+      engEvidence.push(ev.eng);
+    }
+  }
+
+  if (rawWords.length < 2) {
+    return { sourceText: lines.join(' '), translationText: '' };
+  }
+
+  // Candidate boundaries, as word counts. With several OCR lines the
+  // boundary must fall between lines (a visual line never mixes the two
+  // blocks); with a single line, any word boundary is a candidate.
+  const candidates: number[] = [];
+  if (lines.length >= 2) {
+    let count = 0;
+    for (let k = 0; k < lines.length - 1; k++) {
+      count += lineWordCounts[k];
+      candidates.push(count);
+    }
+  } else {
+    for (let k = 1; k < rawWords.length; k++) candidates.push(k);
+  }
+
+  // Prefix sums of both tallies. A boundary is *supported* when the
+  // text above it carries real source evidence AND the text below it
+  // carries real English evidence — that requirement is what stops a
+  // source-only input (translation missing from the OCR) from being
+  // sawn in half just because its first words look foreign.
+  const prefixSrc: number[] = [0];
+  const prefixEng: number[] = [0];
+  for (let i = 0; i < rawWords.length; i++) {
+    prefixSrc.push(prefixSrc[i] + srcEvidence[i]);
+    prefixEng.push(prefixEng[i] + engEvidence[i]);
+  }
+  const totalSrc = prefixSrc[prefixSrc.length - 1];
+  const totalEng = prefixEng[prefixEng.length - 1];
+  // Net score of boundary b: (src above + eng below) − (eng above + src below).
+  const netScore = (b: number) =>
+    prefixSrc[b] - prefixEng[b] + (totalEng - prefixEng[b]) - (totalSrc - prefixSrc[b]);
+  const isSupported = (b: number) => prefixSrc[b] >= 2 && totalEng - prefixEng[b] >= 2;
+
+  const charsBefore = (b: number) => rawWords.slice(0, b).join(' ').length;
+  const totalChars = rawWords.join(' ').length;
+  const balance = (b: number) => Math.abs(charsBefore(b) - (totalChars - charsBefore(b)));
+
+  let best = -1;
+  let bestScore = -Infinity;
+  let bestBalance = Infinity;
+  for (const b of candidates) {
+    if (!isSupported(b)) continue;
+    const score = netScore(b);
+    if (score > bestScore || (score === bestScore && balance(b) < bestBalance)) {
+      best = b;
+      bestScore = score;
+      bestBalance = balance(b);
+    }
+  }
+
+  if (best < 0) {
+    if (lines.length < 2) {
+      // One line and no supported boundary: cannot split responsibly.
+      return { sourceText: lines.join(' '), translationText: '' };
+    }
+    // Multi-line but no lexical support anywhere (e.g. both sentences
+    // are content words only): fall back to the most length-balanced
+    // line split — the card's two blocks are of comparable length.
+    let bestBalanced = candidates[0];
+    let minBalance = Infinity;
+    for (const b of candidates) {
+      if (balance(b) < minBalance) {
+        minBalance = balance(b);
+        bestBalanced = b;
+      }
+    }
+    best = bestBalanced;
+  }
+
+  return {
+    sourceText: rawWords.slice(0, best).join(' ').trim(),
+    translationText: rawWords.slice(best).join(' ').trim(),
+  };
+}
+
+function splitUnspaced(text: string, sourceLanguage: string): SeparatedText {
+  const scriptPattern =
+    getLanguageScriptPattern(sourceLanguage) ?? /[぀-ヿ一-鿿]/;
+
+  let normalized = text.trim();
+  // Remove a leading UI-noise line sitting above a blank line, as before.
+  normalized = normalized.replace(/^[^\n]*\n\n/, '');
+  normalized = normalized.replace(/【/g, '').replace(/】/g, '');
+
+  const flat = normalized.replace(/\s+/g, ' ').trim();
+  if (!flat) return { sourceText: '', translationText: '' };
+
+  // The translation starts at the first Latin letter such that no more
+  // source script appears after it. A Latin run followed by more source
+  // script is a loanword inside the source sentence, not the boundary.
+  let cut = -1;
+  for (let i = 1; i < flat.length; i++) {
+    if (!/[A-Za-z]/.test(flat[i])) continue;
+    if (!scriptPattern.test(flat.slice(0, i))) continue;
+    if (scriptPattern.test(flat.slice(i))) continue;
+    cut = i;
+    break;
+  }
+
+  let sourceRaw = flat;
+  let translationRaw = '';
+  if (cut >= 0) {
+    sourceRaw = flat.slice(0, cut);
+    translationRaw = flat.slice(cut);
+  }
+
+  const sourceText = sourceRaw
+    .replace(/\s+/g, '')
+    .replace(/!/g, '！')
+    .replace(/\?/g, '？')
+    .replace(/^([ぁ-ん])?@/, '')
+    .replace(/^([ぁ-ん])?」/, '')
+    .trim();
+
+  // Only the leading-character OCR fixes are kept (a sentence-initial
+  // capital I misread as l or 1). The old /^I s/ -> 'Is' style rewrites
+  // are gone: they corrupted any translation starting with 'I' + a word
+  // beginning with s/m/n ('I study' -> 'Istudy'). Contraction repair
+  // lives in formatting.ts, with word boundaries.
+  const translationText = translationRaw
+    .replace(/^l(?=\s)/, 'I')
+    .replace(/^1(?=\s)/, 'I')
+    .trim();
+
+  return { sourceText, translationText };
+}
+
+/**
+ * Split OCR text from a Duolingo card into the foreign sentence and its
+ * English translation, without using sentence punctuation as a signal.
+ */
+export function splitSourceTranslation(text: string, sourceLanguage: string): SeparatedText {
+  if (!text || !text.trim()) return { sourceText: '', translationText: '' };
+  return isUnspacedLanguage(sourceLanguage)
+    ? splitUnspaced(text, sourceLanguage)
+    : splitSpaced(text, sourceLanguage);
+}

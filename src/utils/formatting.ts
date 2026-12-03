@@ -2,6 +2,7 @@ import { ProcessedTextPair } from '../types';
 import { Token } from '../services/japaneseTokenizer';
 import { containsKanji } from './kana';
 import { getLanguageProfile, isUnspacedLanguage } from '../services/languageRegistry';
+import { splitSourceTranslation } from './separateText';
 
 /**
  * Formats a single text pair as one Mochi card block (no separator).
@@ -431,121 +432,20 @@ export const formatTranslationWithSelections = (
 };
 
 /**
- * Separates the OCR text into source and translation parts
- * Now uses language registry for extensibility
+ * Separates the OCR text into source and translation parts.
+ *
+ * The split itself lives in ./separateText and is deliberately
+ * punctuation-independent: the old implementation counted [.!?]
+ * marks and assumed the foreign sentence held one or two of them,
+ * which broke on foreign sentences with no terminal punctuation or
+ * with several marks. The separator now splits on OCR line structure
+ * plus per-word language evidence (and, for Japanese/Chinese, on the
+ * script transition). Only the English cleanup below stays here.
  */
 export const separateTextPairs = (text: string, sourceLanguage: string): { sourceText: string; translationText: string } => {
-  let sourceText = '';
-  let translationText = '';
-
-  const profile = getLanguageProfile(sourceLanguage);
-
-  if (!isUnspacedLanguage(sourceLanguage)) {
-    // Spaced languages: Spanish, French, German, etc.
-    let normalizedText = text.replace(/\n/g, ' ').trim();
-    normalizedText = normalizedText
-      .replace(/\s+/g, ' ')
-      .replace(/\| /g, 'I '); // Common Tesseract error
-    
-    const delimiters = [...normalizedText.matchAll(/[.!?]/g)].map(match => match.index);
-    
-    if (delimiters.length >= 2) {
-      if (delimiters.length === 2 || delimiters.length === 3) {
-        const firstDelimiterPos = delimiters[0];
-        const secondDelimiterPos = delimiters[1];
-        
-        const textAfterFirstDelimiter = normalizedText.slice(firstDelimiterPos! + 1);
-        const firstSpaceAfterDelimiter = textAfterFirstDelimiter.search(/\s/);
-        const sourceEndPos = firstDelimiterPos! + firstSpaceAfterDelimiter + 1;
-        
-        sourceText = normalizedText.slice(0, sourceEndPos).trim();
-        translationText = normalizedText.slice(sourceEndPos, secondDelimiterPos! + 1).trim();
-      } else {
-        const secondDelimiterPos = delimiters[1];
-        const fourthDelimiterPos = delimiters[3];
-        
-        sourceText = normalizedText.slice(0, secondDelimiterPos! + 1).trim();
-        translationText = normalizedText.slice(secondDelimiterPos! + 1, fourthDelimiterPos! + 1).trim();
-      }
-    } else if (normalizedText) {
-      // Fallback: try to split by line or assume first sentence is source
-      const sentences = normalizedText.split(/(?<=[.!?])\s+/);
-      if (sentences.length >= 2) {
-        sourceText = sentences[0].trim();
-        translationText = sentences.slice(1).join(' ').trim();
-      } else {
-        // If cannot split, use whole as source (user can edit)
-        sourceText = normalizedText;
-      }
-    }
-  } else {
-    // Unspaced languages: Japanese, Chinese
-    let normalizedText = text.trim();
-    
-    // Remove first line if it's UI noise (before double newline)
-    normalizedText = normalizedText.replace(/^[^\n]*\n\n/, '');
-    
-    normalizedText = normalizedText
-      .replace(/【/g, '')
-      .replace(/】/g, '')
-      .replace(/\s+/g, ' ')
-      .trim();
-
-    normalizedText = normalizedText.replace(/\n/g, ' ').trim();
-
-    // For Japanese: find sentence ending with 。！？!?
-    let japanesePattern: RegExp;
-    if (sourceLanguage === 'jpn') {
-      japanesePattern = /^.*?([^。！？!?]+[。！？!?])/;
-    } else {
-      // Chinese uses 。？！
-      japanesePattern = /^.*?([^。！？!?]+[。！？!?])/;
-    }
-
-    const match = normalizedText.match(japanesePattern);
-
-    if (match) {
-      sourceText = match[1]
-        .replace(/!/g, '！')
-        .replace(/\?/g, '？')
-        .replace(/\s+/g, '')
-        .trim();
-      
-      const remainingText = normalizedText.slice(match[0].length).trim();
-      
-      const translationMatch = remainingText.match(/([^.!?]+[.!?])/);
-      
-      if (translationMatch) {
-        translationText = translationMatch[1]
-          .replace(/^l/, 'I ')
-          .replace(/^1/, 'I ')
-          .replace(/^I s/, 'Is')
-          .replace(/^I m/, "I'm")
-          .replace(/^I n/, 'In')
-          .trim();
-      } else if (remainingText) {
-        // Fallback: take remaining as translation
-        translationText = remainingText.split(/[。！？]/)[0]?.trim() || remainingText;
-      }
-
-      sourceText = sourceText
-        .replace(/^([ぁ-ん])?@/, '')
-        .replace(/^([ぁ-ん])?」/, '');
-        
-    } else {
-      // Could not find Japanese sentence pattern — fallback heuristic
-      // Split by known Japanese characters vs English
-      const jaChars = normalizedText.match(/[一-龯ぁ-んァ-ン。！？、]+/g);
-      if (jaChars && jaChars.length > 0) {
-        // Longest Japanese segment is likely source
-        sourceText = jaChars.reduce((a, b) => a.length > b.length ? a : b, '').trim();
-        // Rest is translation — find English sentences
-        const afterSource = normalizedText.slice(normalizedText.indexOf(sourceText) + sourceText.length).trim();
-        const engMatch = afterSource.match(/[A-Za-z][^。.!?]*[.!?]/);
-        translationText = engMatch ? engMatch[0].trim() : afterSource;
-      }
-    }
-  }
+  const separated = splitSourceTranslation(text, sourceLanguage);
+  const sourceText = separated.sourceText;
+  let translationText = separated.translationText;
 
   // Clean up English translation OCR errors (contractions)
   if (translationText) {
