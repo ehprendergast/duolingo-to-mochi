@@ -145,13 +145,14 @@ async function handleAnthropic(image) {
   const { mediaType, data } = parseImage(image);
   // Most capable first; a 404 means the model name isn't available on
   // this account, so fall through to the next one (same pattern as
-  // furigana.mjs).
+  // furigana.mjs). Every previous entry retired: Sonnet 4.5 on
+  // 2026-11-30, Opus 4.1 on 2026-08-05 (Anthropic flagged 7 failed
+  // requests to it on 2026-12-02 — the chain was falling through the
+  // dead Sonnet first), and the Claude 3 generation before them.
   const models = [
     process.env.ANTHROPIC_BOOK_OCR_MODEL,
-    'claude-sonnet-4-5-20250929',
-    'claude-opus-4-1-20250805',
-    'claude-3-7-sonnet-20250224',
-    'claude-3-5-sonnet-20241022'
+    'claude-sonnet-5-5',
+    'claude-opus-5-5'
   ].filter(Boolean);
 
   let lastError = 'no models attempted';
@@ -167,7 +168,9 @@ async function handleAnthropic(image) {
         body: JSON.stringify({
           model,
           max_tokens: 4000,
-          temperature: 0,
+          // No temperature: the 5.5 generation rejects sampling
+          // parameters with a 400 (and this loop only falls through
+          // on 404, so a 400 would kill the whole Anthropic path).
           system: SYSTEM_PROMPT,
           messages: [{
             role: 'user',

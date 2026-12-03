@@ -63,14 +63,17 @@ export const handler=async(event)=>{
 async function genAnthropic(text,context,language){
   const sysPrompt=`You are a Japanese furigana generator. You are given a word AS IT APPEARS in a sentence; return its hiragana reading exactly as it is read in that sentence. Use the sentence context to choose the correct reading — kun'yomi for native Japanese words, verbs and adjectives, on'yomi for Sino-Japanese compounds — as the word is actually read in context, never an isolated-character reading. Return ONLY JSON: {"reading":"hiragana"} Examples: word 履きます in "靴を履きます" -> はきます, 布->ぬの, 寒い->さむい, 学生->がくせい, 美しい->うつくしい, お任せ->おまかせ.`;
   const userPrompt=context?`Sentence: "${context}"\nWord as it appears: "${text}"`:`Word: "${text}"`;
-  const models=['claude-3-5-haiku-20241022','claude-3-5-sonnet-20241022','claude-3-haiku-20240307'];
+  // The Claude 3 generation previously listed here has retired; the
+  // current equivalents are the 5.5 models (see book-ocr.mjs).
+  const models=['claude-sonnet-5-5','claude-opus-5-5'];
   let last;
   for(const model of models){
     try{
       const res=await fetch('https://api.anthropic.com/v1/messages',{
         method:'POST',
         headers:{'Content-Type':'application/json','x-api-key':process.env.ANTHROPIC_API_KEY,'anthropic-version':'2023-06-01'},
-        body:JSON.stringify({model,max_tokens:100,system:sysPrompt,messages:[{role:'user',content:userPrompt}],temperature:0})
+        // No temperature: the 5.5 generation rejects sampling parameters with a 400.
+        body:JSON.stringify({model,max_tokens:100,system:sysPrompt,messages:[{role:'user',content:userPrompt}]})
       });
       const raw=await res.text();
       console.log(`${model} status ${res.status} ${raw.slice(0,400)}`);
