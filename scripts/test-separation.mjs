@@ -172,6 +172,52 @@ check(
   'I study Chinese every day'
 );
 
+/* ------------- Watermark + contraction evidence (Dec 3) ------------- */
+
+// The reported card: "ya veremos / we'll see" came out as a single
+// line "ya veremos we'll see duolingo ||" — the logo OCR'd into the
+// text, "ya" was missing from the Spanish stopwords, and "we'll"
+// matched no English stopword, so no boundary was supported.
+check(
+  'Spanish watermark line below the translation is dropped',
+  'ya veremos\nwe\'ll see\nduolingo',
+  'spa',
+  'ya veremos',
+  'we\'ll see'
+);
+
+check(
+  'Spanish, everything merged into one line incl. watermark',
+  'ya veremos we\'ll see duolingo',
+  'spa',
+  'ya veremos',
+  'we\'ll see'
+);
+
+check(
+  'Spanish, watermark line with copyright mark above the card',
+  '© duolingo\nya veremos\nwe\'ll see',
+  'spa',
+  'ya veremos',
+  'we\'ll see'
+);
+
+check(
+  'Spanish single line split on a contraction-led translation',
+  'No entiendo I don\'t understand',
+  'spa',
+  'No entiendo',
+  'I don\'t understand'
+);
+
+check(
+  'Japanese watermark line is dropped too',
+  '私は学生です\nI am a student\nduolingo',
+  'jpn',
+  '私は学生です',
+  'I am a student'
+);
+
 /* ---------------------------- Degenerate ---------------------------- */
 
 test('empty text yields empty pair', () => {

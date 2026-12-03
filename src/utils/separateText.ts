@@ -51,6 +51,23 @@ const ENGLISH_STOPWORDS = new Set([
   'there', 'here', 'very', 'just', 'also', 'too', 'as', 'than',
 ]);
 
+/**
+ * English contractions. OCR text is scored word by word, and a bare
+ * stopword list never matches "we'll" or "don't" — yet a contraction
+ * is one of the strongest signals that a block is the English side.
+ * (Spanish "ya veremos / we'll see" scored zero on both sides before
+ * this set existed, so the card came out as one unsplit line.)
+ */
+const ENGLISH_CONTRACTIONS = new Set([
+  "i'm", "you're", "he's", "she's", "it's", "we're", "they're",
+  "i've", "you've", "we've", "they've",
+  "i'll", "you'll", "he'll", "she'll", "we'll", "they'll",
+  "i'd", "you'd", "he'd", "she'd", "we'd", "they'd",
+  "don't", "doesn't", "didn't", "can't", "won't", "wouldn't", "couldn't", "shouldn't",
+  "isn't", "aren't", "wasn't", "weren't", "haven't", "hasn't", "hadn't",
+  "that's", "what's", "there's", "here's", "let's", "ain't",
+]);
+
 /** Function words per Latin-script (or partially Latin) source language. */
 const SOURCE_STOPWORDS: Record<string, Set<string>> = {
   spa: new Set([
@@ -58,7 +75,7 @@ const SOURCE_STOPWORDS: Record<string, Set<string>> = {
     'está', 'están', 'estoy', 'yo', 'tú', 'él', 'ella', 'nosotros', 'nosotras',
     'mi', 'mis', 'tu', 'tus', 'su', 'sus', 'y', 'o', 'pero', 'que', 'qué', 'de', 'del',
     'en', 'a', 'al', 'con', 'por', 'para', 'sin', 'sobre', 'cómo', 'dónde', 'cuándo',
-    'quién', 'no', 'sí', 'muy', 'más', 'también', 'este', 'esta', 'esto', 'estos', 'estas',
+    'quién', 'no', 'sí', 'ya', 'muy', 'más', 'también', 'este', 'esta', 'esto', 'estos', 'estas',
     'ese', 'esa', 'eso', 'tiene', 'tienen', 'tengo', 'hay', 'estamos', 'estás',
   ]),
   fra: new Set([
@@ -161,6 +178,15 @@ function wordEvidence(
   if (norm) {
     if (sourceStopwords?.has(norm)) src += 2;
     if (ENGLISH_STOPWORDS.has(norm)) eng += 2;
+    if (ENGLISH_CONTRACTIONS.has(norm)) eng += 2;
+    // A contraction not in the set still betrays its head word:
+    // "we'll" -> "we", "i'm" -> "i".
+    const apostrophe = norm.search(/['’]/);
+    if (apostrophe > 0) {
+      const head = norm.slice(0, apostrophe);
+      if (sourceStopwords?.has(head)) src += 2;
+      if (ENGLISH_STOPWORDS.has(head)) eng += 2;
+    }
   }
   if (scriptPattern && scriptPattern.test(rawWord)) src += 3;
   if (/[¿¡]/.test(rawWord)) src += 2;
@@ -326,12 +352,33 @@ function splitUnspaced(text: string, sourceLanguage: string): SeparatedText {
 }
 
 /**
+ * The Duolingo logo in the corner of every card screenshot OCRs as the
+ * word "duolingo". The Tesseract path filters an exact-match line, but
+ * the cloud OCR path does not, and variants like "© duolingo" slip past
+ * both — the word then lands in the translation ("we'll see duolingo")
+ * or, merged into a single line, blocks the split entirely. Strip it
+ * here, where every OCR path converges: drop any line that is only the
+ * watermark, and drop a trailing standalone watermark token.
+ */
+function stripDuolingoWatermark(text: string): string {
+  const isWatermarkLine = (line: string) =>
+    line.toLowerCase().replace(/[^\p{L}]/gu, '') === 'duolingo';
+  const kept = text.split('\n').filter((line) => !isWatermarkLine(line));
+  return kept
+    .join('\n')
+    .replace(/(^|\s)duolingo[.\s]*$/i, '$1')
+    .trimEnd();
+}
+
+/**
  * Split OCR text from a Duolingo card into the foreign sentence and its
  * English translation, without using sentence punctuation as a signal.
  */
 export function splitSourceTranslation(text: string, sourceLanguage: string): SeparatedText {
   if (!text || !text.trim()) return { sourceText: '', translationText: '' };
+  const cleanedText = stripDuolingoWatermark(text);
+  if (!cleanedText.trim()) return { sourceText: '', translationText: '' };
   return isUnspacedLanguage(sourceLanguage)
-    ? splitUnspaced(text, sourceLanguage)
-    : splitSpaced(text, sourceLanguage);
+    ? splitUnspaced(cleanedText, sourceLanguage)
+    : splitSpaced(cleanedText, sourceLanguage);
 }
